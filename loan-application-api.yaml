@@ -1,0 +1,468 @@
+openapi: 3.1.0
+info:
+  title: PT. XYZ - Loan Application API
+  version: 1.0.0
+  description: |
+    Spesifikasi API fitur **Pengajuan Pinjaman Online** PT. XYZ.
+
+    **Asumsi desain**
+    - Nama service (Loan, Auth, Payment) adalah asumsi, karena diagram tidak memberi label.
+    - Metode bunga: **flat per bulan**.
+      `monthlyInstallment = amount / tenorMonths + amount * interestRate / 100`.
+      Contoh: Rp5.000.000, 6 bulan, 1,5% per bulan = 833.333 + 75.000 = **Rp908.333** per bulan.
+      Selisih pembulatan dibebankan pada cicilan terakhir.
+    - Semua nominal dalam Rupiah (integer, tanpa desimal).
+    - Waktu memakai format ISO 8601 dengan zona waktu.
+servers:
+  - url: https://api.xyz.co.id/v1
+    description: Production
+  - url: https://api-sandbox.xyz.co.id/v1
+    description: Sandbox
+security:
+  - bearerAuth: []
+tags:
+  - name: Loan Simulation
+  - name: Loan Application
+  - name: Webhook
+
+paths:
+  /loans/simulations:
+    post:
+      tags: [Loan Simulation]
+      summary: Simulasi cicilan
+      description: Menghitung estimasi cicilan tanpa membuat pengajuan.
+      operationId: simulateLoan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimulationRequest'
+            example:
+              productCode: PERSONAL_LOAN
+              amount: 5000000
+              tenorMonths: 6
+      responses:
+        '200':
+          description: Hasil simulasi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimulationResponse'
+              example:
+                amount: 5000000
+                tenorMonths: 6
+                interestRate: 1.5
+                interestMethod: FLAT_MONTHLY
+                monthlyInstallment: 908333
+                totalInterest: 450000
+                totalRepayment: 5450000
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /loans/applications:
+    post:
+      tags: [Loan Application]
+      summary: Ajukan pinjaman
+      operationId: createLoanApplication
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApplicationRequest'
+            example:
+              productCode: PERSONAL_LOAN
+              amount: 5000000
+              tenorMonths: 6
+              purpose: MODAL_USAHA
+              disbursementAccount:
+                bankCode: '014'
+                accountNumber: '1234567890'
+      responses:
+        '201':
+          description: Pengajuan berhasil dibuat
+          headers:
+            Location:
+              description: URL resource pengajuan
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+              example:
+                applicationId: APP-20261204-0001
+                status: UNDER_REVIEW
+                amount: 5000000
+                tenorMonths: 6
+                interestRate: 1.5
+                monthlyInstallment: 908333
+                createdAt: '2026-12-04T10:00:00+07:00'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: KYC belum terverifikasi
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                code: KYC_NOT_VERIFIED
+                message: Lengkapi verifikasi KYC terlebih dahulu
+                correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+        '409':
+          description: Pinjaman aktif sudah ada atau idempotency key duplikat
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                activeLoan:
+                  value:
+                    code: ACTIVE_LOAN_EXISTS
+                    message: Masih ada pinjaman aktif
+                    correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+                duplicate:
+                  value:
+                    code: DUPLICATE_REQUEST
+                    message: Idempotency key sudah digunakan dengan payload berbeda
+                    correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+        '422':
+          description: Melebihi limit kredit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                code: CREDIT_LIMIT_EXCEEDED
+                message: Nominal melebihi limit yang tersedia
+                correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/CoreBankingUnavailable' }
+
+    get:
+      tags: [Loan Application]
+      summary: Daftar pengajuan milik user
+      operationId: listLoanApplications
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/ApplicationStatus' }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Daftar pengajuan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, page, size, totalItems]
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Application' }
+                  page: { type: integer }
+                  size: { type: integer }
+                  totalItems: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /loans/applications/{id}:
+    get:
+      tags: [Loan Application]
+      summary: Cek status pengajuan
+      operationId: getLoanApplication
+      parameters:
+        - $ref: '#/components/parameters/ApplicationId'
+      responses:
+        '200':
+          description: Detail pengajuan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+              examples:
+                underReview:
+                  summary: Sedang direview
+                  value:
+                    applicationId: APP-20261204-0001
+                    status: UNDER_REVIEW
+                    amount: 5000000
+                    tenorMonths: 6
+                    interestRate: 1.5
+                    monthlyInstallment: 908333
+                    createdAt: '2026-12-04T10:00:00+07:00'
+                    updatedAt: '2026-12-04T10:00:00+07:00'
+                rejected:
+                  summary: Ditolak
+                  value:
+                    applicationId: APP-20261204-0002
+                    status: REJECTED
+                    amount: 20000000
+                    tenorMonths: 12
+                    interestRate: 1.5
+                    monthlyInstallment: 2833333
+                    rejectionReason: CREDIT_SCORE_TOO_LOW
+                    createdAt: '2026-12-04T09:00:00+07:00'
+                    updatedAt: '2026-12-04T09:20:00+07:00'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /loans/applications/{id}/cancel:
+    post:
+      tags: [Loan Application]
+      summary: Batalkan pengajuan
+      description: Hanya dapat dilakukan saat status `UNDER_REVIEW`.
+      operationId: cancelLoanApplication
+      parameters:
+        - $ref: '#/components/parameters/ApplicationId'
+      responses:
+        '200':
+          description: Pengajuan dibatalkan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+              example:
+                applicationId: APP-20261204-0001
+                status: CANCELLED
+                amount: 5000000
+                tenorMonths: 6
+                interestRate: 1.5
+                monthlyInstallment: 908333
+                createdAt: '2026-12-04T10:00:00+07:00'
+                updatedAt: '2026-12-04T10:05:00+07:00'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Status tidak memungkinkan pembatalan
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                code: INVALID_STATUS_TRANSITION
+                message: Pengajuan hanya dapat dibatalkan saat UNDER_REVIEW
+                correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+webhooks:
+  applicationStatusChanged:
+    post:
+      tags: [Webhook]
+      summary: Notifikasi perubahan status pengajuan
+      description: |
+        Dikirim ke URL webhook yang didaftarkan mitra/mobile backend.
+
+        **Keamanan:** header `X-Signature` berisi HMAC-SHA256 dari raw body
+        menggunakan shared secret. Penerima wajib memverifikasi signature.
+
+        **Retry:** jika penerima tidak membalas 2xx, sistem mengulang dengan
+        exponential backoff (maks. 5 kali). Gunakan `eventId` untuk deduplikasi.
+      parameters:
+        - name: X-Signature
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookEvent'
+            example:
+              eventId: 7d4b1c0e-2a9f-4f0b-8f43-9b6a1e5d0c21
+              applicationId: APP-20261204-0001
+              status: APPROVED
+              occurredAt: '2026-12-04T10:15:00+07:00'
+      responses:
+        '200':
+          description: Event diterima
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: X-Idempotency-Key
+      in: header
+      required: true
+      description: UUID unik per percobaan pengajuan, untuk mencegah pengajuan ganda.
+      schema: { type: string, format: uuid }
+    ApplicationId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, examples: [APP-20261204-0001] }
+
+  schemas:
+    SimulationRequest:
+      type: object
+      required: [productCode, amount, tenorMonths]
+      properties:
+        productCode: { type: string, examples: [PERSONAL_LOAN] }
+        amount:
+          type: integer
+          minimum: 500000
+          maximum: 50000000
+        tenorMonths:
+          type: integer
+          minimum: 1
+          maximum: 24
+
+    SimulationResponse:
+      type: object
+      required: [amount, tenorMonths, interestRate, interestMethod, monthlyInstallment, totalInterest, totalRepayment]
+      properties:
+        amount: { type: integer }
+        tenorMonths: { type: integer }
+        interestRate:
+          type: number
+          description: Persentase bunga per bulan
+        interestMethod:
+          type: string
+          enum: [FLAT_MONTHLY]
+        monthlyInstallment: { type: integer }
+        totalInterest: { type: integer }
+        totalRepayment: { type: integer }
+
+    CreateApplicationRequest:
+      type: object
+      required: [productCode, amount, tenorMonths, purpose, disbursementAccount]
+      properties:
+        productCode: { type: string, examples: [PERSONAL_LOAN] }
+        amount:
+          type: integer
+          minimum: 500000
+          maximum: 50000000
+        tenorMonths:
+          type: integer
+          minimum: 1
+          maximum: 24
+        purpose:
+          type: string
+          enum: [MODAL_USAHA, PENDIDIKAN, KESEHATAN, KONSUMTIF, LAINNYA]
+        disbursementAccount:
+          type: object
+          required: [bankCode, accountNumber]
+          properties:
+            bankCode: { type: string, examples: ['014'] }
+            accountNumber: { type: string, examples: ['1234567890'] }
+
+    ApplicationStatus:
+      type: string
+      description: |
+        Alur: UNDER_REVIEW -> APPROVED / REJECTED -> DISBURSED.
+        CANCELLED hanya dari UNDER_REVIEW.
+      enum: [UNDER_REVIEW, APPROVED, REJECTED, DISBURSED, CANCELLED]
+
+    Application:
+      type: object
+      required: [applicationId, status, amount, tenorMonths, interestRate, monthlyInstallment, createdAt]
+      properties:
+        applicationId: { type: string }
+        status: { $ref: '#/components/schemas/ApplicationStatus' }
+        amount: { type: integer }
+        tenorMonths: { type: integer }
+        interestRate:
+          type: number
+          description: Persentase bunga flat per bulan
+        monthlyInstallment: { type: integer }
+        rejectionReason:
+          type: string
+          description: Hanya ada jika status REJECTED
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    WebhookEvent:
+      type: object
+      required: [eventId, applicationId, status, occurredAt]
+      properties:
+        eventId: { type: string, format: uuid }
+        applicationId: { type: string }
+        status: { $ref: '#/components/schemas/ApplicationStatus' }
+        occurredAt: { type: string, format: date-time }
+
+    Error:
+      type: object
+      required: [code, message, correlationId]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        correlationId:
+          type: string
+          description: ID untuk penelusuran log di Kibana
+
+  responses:
+    BadRequest:
+      description: Data tidak valid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: INVALID_REQUEST
+            message: Nominal atau tenor di luar batas
+            correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+    Unauthorized:
+      description: Token salah atau kedaluwarsa
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: UNAUTHORIZED
+            message: Token tidak valid
+            correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+    NotFound:
+      description: Pengajuan tidak ditemukan
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: APPLICATION_NOT_FOUND
+            message: Pengajuan tidak ditemukan
+            correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+    TooManyRequests:
+      description: Terlalu banyak request (rate limit)
+      headers:
+        Retry-After:
+          description: Detik sebelum boleh mencoba lagi
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: RATE_LIMIT_EXCEEDED
+            message: Terlalu banyak request, coba lagi nanti
+            correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+    InternalError:
+      description: Kesalahan internal server
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: INTERNAL_ERROR
+            message: Terjadi kesalahan, hubungi dukungan dengan correlationId
+            correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
+    CoreBankingUnavailable:
+      description: Core banking tidak tersedia
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: CORE_BANKING_UNAVAILABLE
+            message: Layanan sementara tidak tersedia, coba lagi nanti
+            correlationId: c1f3a9e2-7b1d-4c55-9a10-2f6e8d3b4a11
